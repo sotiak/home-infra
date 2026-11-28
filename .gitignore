@@ -38,3 +38,6 @@ go.work.sum
 
 # Nix
 .pre-commit-config.yaml
+
+# Local research notes (not tracked)
+docs/research/
