@@ -31,6 +31,12 @@ let
   };
 in
 pkgs.mkShell {
+  # Project-scoped path to the host-side sops-nix secret.
+  ATERM_PASSWORD_FILE = "/run/secrets/aterm-password";
+
+  # The aterm CLI is pure Go; keep cgo (and gcc) out of the shell.
+  CGO_ENABLED = "0";
+
   packages =
     (with pkgs; [
       # Keep the shell focused on the tools we use locally so editing and
