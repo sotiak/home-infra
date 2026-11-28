@@ -1,6 +1,13 @@
 creation_rules:
-  - path_regex: ^secrets/.*\.(yaml|txt)$
+  # Add the monitoring VM's SSH host key as an age recipient after the first
+  # boot:
+  #   ssh root@monitoring-01 cat /etc/ssh/ssh_host_ed25519_key.pub | ssh-to-age
+  - path_regex: ^secrets/monitoring\.yaml$
     age: >-
-      age1dqenkp0fdrrw0mfj222rrh25qwwlzgf0tud2zvmrshctudc5n97swt4ecq
-    pgp: >-
-      30B3D66B945D4F401B63338C0D24BF6D3FBDACB0
+      age1rnd7gl8cxzhak9kjs70uqcxxcnhgpxyk7kesyt9dnfxemnxrtgnqstshqz
+  - path_regex: ^secrets/regza\.yaml$
+    age: >-
+      age12adys7desaerwvlftgehgkdtm0dhupvm5mvvarwjr4xquaaqlvus5whzl7
+  - path_regex: ^secrets/aterm\.yaml$
+    age: >-
+      age12adys7desaerwvlftgehgkdtm0dhupvm5mvvarwjr4xquaaqlvus5whzl7
