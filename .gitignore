@@ -34,6 +34,7 @@ go.work.sum
 # Direnv
 .direnv/
 .env
+.env.local
 
 # Nix
 .pre-commit-config.yaml

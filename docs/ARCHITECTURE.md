@@ -2,179 +2,151 @@
 
 ## 目的
 
-このリポジトリは、SwitchBot Meter Plus の温湿度と自宅回線の speed test 結果を定期取得し、VictoriaMetrics に保存するための最小構成の監視パイプラインです。
+このリポジトリは、自宅のProxmox VE上で動く監視VMをNixOSで管理するためのものです。SwitchBot Meter Plusの温湿度をHome Assistant経由で取得し、WSL上のOpenCodeの利用統計とあわせてVictoriaMetricsに保存してGrafanaで可視化します。
 
-この構成にしている理由は、Raspberry Pi 上で長期間安定して動かすには、常駐プロセスや中間ストレージを増やさず、1 回ごとの取得処理を小さく閉じたほうが運用コストと故障点を減らせるためです。
+PVEホストとHome Assistant VMは既存の手動管理のままとし、このリポジトリではNixOSゲストだけを宣言的に管理します。
 
 ## システム全体
 
-```mermaid
-architecture-beta
-    group host(server)[Raspberry Pi]
+```text
+SwitchBot Meter Plus
+        │ Bluetooth (Home Assistant の switchbot 統合)
+        ▼
+Home Assistant VM (PVE VM 100, 192.168.10.101)
+        │ /api/prometheus + Bearer token
+        ▼
+monitoring-01 VM (PVE VM 101, NixOS, 192.168.10.102)
+        ├─ VictoriaMetrics 127.0.0.1:8428
+        ├─ Grafana 127.0.0.1:3000（tailscale serve 443）
+        ├─ node-exporter 127.0.0.1:9100
+        └─ Tailscale（tailscale serve TCP 8428）
 
-    service timer(logos:systemd-icon)[systemd timer] in host
-    service svc(logos:systemd-icon)[systemd service] in host
-    service env(logos:linux-tux)[sops-nix env file] in host
-    service climate(logos:go)[meterplus-to-victoriametrics] in host
-    service speed(logos:linux-tux)[cloudflare-speedtest-to-victoriametrics] in host
+WSL (e14-wsl)
+  └─ OpenCode + systemd user timer（1分間隔）
+        │ /api/v1/import/prometheus
+        ▼
+monitoring-01 の tailnet TCP 8428 → VictoriaMetrics
 
-    service sb(logos:cloud)[SwitchBot API v1.1]
-    service cf(logos:cloudflare-icon)[Cloudflare Speed Test]
-    service vm(logos:victoriametrics-icon)[VictoriaMetrics]
-    service gf(logos:grafana)[Grafana]
-
-    junction j1
-    junction j2
-
-    timer:B -- Ticks every minute --> j1
-    j1:R -- Starts oneshot job --> svc:L
-    env:B -- Supplies runtime secrets and endpoints --> j2
-    j2:R -- Loaded at process start --> climate:L
-    svc:R -- Executes --> climate:L
-    svc:R -- Executes --> speed:L
-    climate:R -- GET device status --> sb:L
-    speed:R -- Run active test --> cf:L
-    climate:B -- POST Prometheus text --> vm:T
-    speed:B -- POST Prometheus text --> vm:T
-    gf:B -- Queries metrics --> vm:R
+PVE 9.2 (Debian, 192.168.10.100)
+  ├─ VM 100 homeassistant（手動管理）
+  └─ VM 101 monitoring-01（このリポジトリで管理）
 ```
 
 ## コンポーネント
 
-### 1. systemd timer/service
+### PVEホスト
 
-- `nix/modules/nixos/meterplus-to-victoriametrics.nix` が `meterplus-to-victoriametrics` の timer/service を定義します。
-- host はその module を import し、service は Nix がビルドした Go バイナリを `Type=oneshot` で 1 回だけ実行します。
+- Proxmox VE 9.2.32（Debianベース）のシングルノードです。
+- ホスト自体の設定はNixでは管理せず、[docs/PVE.md](PVE.md) に構成とVM作成手順を記録します。
+- 既存のHome Assistant VM（VM 100）はそのまま動かします。
 
-この方式を採っている理由は、ポーリング専用の常駐ワーカーを持たずに済み、再起動・障害復旧・ログ確認を systemd に寄せられるうえ、unit 定義と実行バイナリを同じ Nix 世代に閉じ込められるためです。
+### Home Assistant
 
-### 2. Go CLI
+- SwitchBot Meter Plusを公式の`switchbot`統合（Bluetooth）で取り込んでいます。
+- `prometheus`統合で、温湿度とバッテリーの3エンティティだけを`/api/prometheus`に公開します。
+- 認証はlong-lived access tokenです。
+- HAの設定は手動管理で、手順は [docs/HA.md](HA.md) に残します。
 
-- 実体は `cmd/meterplus-to-victoriametrics/main.go` です。
-- `nix/packages/meterplus-to-victoriametrics/default.nix` がこのコマンドを package 化し、Pi の store path に配置します。
-- 起動時に環境変数を読み込み、SwitchBot API から温湿度を取得し、そのまま VictoriaMetrics に書き込みます。
+### monitoring-01
 
-このプロセスを単一責務にしている理由は、取得と保存の経路を短く保ち、障害時の切り分けを簡単にするためです。現状は 1 デバイスの温湿度転送だけに用途を絞っており、汎用的な収集基盤にはしていません。
+- NixOSのVMです。Grafana、VictoriaMetrics、node-exporter、Tailscale、qemu-guest-agentを動かします。
+- VictoriaMetricsはlocalhostだけで待ち受け、HAを60秒間隔、自分自身のnode-exporterを30秒間隔でスクレイプします。
+- Grafanaはlocalhostで待ち受け、`tailscale serve`でtailnetにHTTPS公開します。VictoriaMetricsをデータソースとしてprovisioningし、`condition`と`agents`のダッシュボードを配置します。
+- `tailscale serve --tcp 8428`でVictoriaMetricsの書き込み口もtailnetにだけ公開し、WSLの収集スクリプトからのメトリクスを受けます。LANには公開しません。
+- HAトークンとGrafanaの認証情報はsops-nixで管理します。
 
-### 3. Speed test bash CLI
+### デプロイ
 
-- `nix/packages/cloudflare-speedtest-to-victoriametrics/default.nix` に埋め込んだ bash script が Cloudflare speed test の結果を VictoriaMetrics に送ります。
-- `nix/modules/nixos/cloudflare-speedtest-to-victoriametrics.nix` が timer/service を定義します。
-- `flake.nix` の input で upstream CLI を固定し、service は `nix run` ではなくそのバイナリを直接実行します。
+- 初回はNixOSインストーラISOから`nixos-anywhere`でインストールします。
+- 以降は`deploy-rs`でTailscale名`monitoring-01`にデプロイします。
+- deploy-rsの`magicRollback`と`autoRollback`は既定で有効です。
 
-この経路を bash + oneshot にしている理由は、処理が「1 回測ってそのまま投げる」だけで閉じており、常駐プロセスや中間状態を持ち込む価値がまだないためです。失敗をその回の unit failure に寄せることで、speed test 自体が重い処理でも異常の発見を systemd/journal に集約できます。
+## データフロー
 
-### 4. SwitchBot API
+```text
+SwitchBot Meter Plus
+  → Home Assistant (Bluetooth)
+  → HA Prometheus integration (`/api/prometheus`)
+  → VictoriaMetrics (scrape every 60s)
+  → Grafana (Provisioned dashboard `condition`)
 
-- `GET /v1.1/devices/{deviceID}/status` を利用します。
-- 認証ヘッダは token, secret, timestamp, nonce から毎回生成します。
-
-毎回 API から最新値を取得する理由は、ローカル状態を持たずに済み、Pi 側で同期やキャッシュ整合性を考えなくてよいためです。
-
-### 5. Cloudflare Speed Test
-
-- `cloudflare-speed-cli --json --auto-save false` を使います。
-- script は JSON のうち監視に効く主要値だけを Prometheus text format へ変換します。
-- ラベルは `source`, `interface_name`, `is_wireless`, `asn` に絞ります。
-
-主要値だけへ絞る理由は、あとから使わない系列まで保存すると家庭内監視としては複雑さのほうが勝ちやすいためです。位置情報や測定 ID をラベルに含めないのも、高カーディナリティを避けて長期運用を軽くするためです。
-
-### 6. VictoriaMetrics
-
-- Go CLI は Prometheus text format を `POST /api/v1/import/prometheus` に送信します。
-- 保存先を VictoriaMetrics に限定し、別の保存形式への抽象化はしていません。
-
-抽象化を入れていない理由は、このリポジトリの目的が「家庭内メトリクスを VictoriaMetrics に入れること」で明確だからです。保存先を切り替える需要がまだない段階では、汎用化より単純さを優先します。
-
-### 7. Grafana
-
-- `nix/hosts/rpi4-01/grafana.nix` が `rpi4-01` の Grafana 設定を定義します。
-- dashboard JSON は `nix/hosts/rpi4-01/grafana/dashboards` に置き、host から provision します。
-
-Grafana を host-local な別ファイルへ切り出している理由は、dashboard も設定も現時点では `rpi4-01` 専用資産だからです。共有 module に上げる前に、まず host 内で関心を分けたほうが KISS/YAGNI に合い、未使用の抽象化を増やさずに済みます。
-
-## アプリケーション内部
-
-```mermaid
-architecture-beta
-    group app(logos:go)[Go CLI]
-
-    service main(logos:go)[main] in app
-    service load(logos:go)[loadEnvironment] in app
-    service run(logos:go)[run] in app
-    service fetch(logos:go)[fetchClimate] in app
-    service auth(logos:go)[newAuthHeaders] in app
-    service write(logos:go)[writeClimateMetrics] in app
-    service payload(logos:go)[climateMetricsPayload] in app
-
-    main:B -- Loads config --> load:T
-    main:R -- Starts flow --> run:L
-    run:B -- Reads climate --> fetch:T
-    fetch:R -- Builds auth headers --> auth:L
-    run:R -- Persists metrics --> write:L
-    write:B -- Formats body --> payload:T
+OpenCode (WSL)
+  → `opencode stats --all --tools --json`（公式統計API: 全体・モデル別・ツール別の累計）
+  → systemd user timer（1分間隔）
+  → VictoriaMetrics (`/api/v1/import/prometheus`, tailnet TCP 8428)
+  → Grafana (Provisioned dashboard `opencode`)
 ```
-
-## 実行シーケンス
-
-```mermaid
-sequenceDiagram
-    participant Timer as systemd timer
-    participant Service as systemd service
-    participant CLI as Go CLI
-    participant SB as SwitchBot API
-    participant CF as Cloudflare Speed Test
-    participant VM as VictoriaMetrics
-
-    Timer->>Service: trigger every minute
-    Service->>CLI: start climate process
-    CLI->>CLI: load env
-    CLI->>SB: GET /v1.1/devices/{deviceID}/status
-    SB-->>CLI: temperature, humidity
-    CLI->>VM: POST /api/v1/import/prometheus
-    VM-->>CLI: 2xx on success
-    Service->>CF: start speed test process every 15 minutes
-    CF->>VM: POST /api/v1/import/prometheus
-    VM-->>CF: 2xx on success
-```
-
-## 設定
-
-必要な追加設定はありません。SwitchBot 側だけが環境変数を必要とします。
-
-- `SWITCHBOT_TOKEN`
-- `SWITCHBOT_CLIENT_SECRET`
-- `SWITCHBOT_METERPLUS_DEVICE_ID`
-
-VictoriaMetrics の書き込み先は同一ホスト上のローカルインスタンスに固定しています。送信先を host 設定から切り離す理由は、収集先がそのホスト自身で変わらない以上、secret 配布や runtime 設定に含める必要がないためです。speed test 側も同じ方針にしているのは、家庭内の 1 台構成で送信先の抽象化を足すと、監視対象より設定面のほうが複雑になりやすいためです。
 
 ## 設計上の判断
 
-### 常駐型ではなくバッチ型
+### 自作アプリをやめてHome Assistantに寄せる
 
-1 分ごとの取得処理は短時間で完結するため、常駐デーモンより oneshot 実行のほうが故障点が少なくなります。メモリリークや長期接続の劣化も避けやすく、Pi のような小さなホストに向いています。
+以前はGo製のpollerがSwitchBot Cloud APIを叩いていました。現在はHAがMeter PlusをBluetoothで取り込んでいるため、HAの`prometheus`統合をそのまま使います。新しいデーモンを増やさず、自作コードの保守も不要になります。
 
-### 中間キューやローカル永続化を持たない
+### VMを使う（LXCではなく）
 
-取得失敗時はその回を失う設計です。これは、家庭内監視では完全配送より構成の単純さのほうが価値が高い、という判断に基づいています。speed test の失敗も同様に埋め合わせず、その回の失敗として journal と unit status に残します。
+NixOSをPVEのLXCで動かすのは、特権・ネスト設定やsystemd周りでPVEホストに依存しやすい構成です。VMなら`nixos-anywhere`で初期導入でき、PVEホストから独立して再起動・移行できます。
 
-### 1 デバイス専用
+### PVEホストはDebianのまま
 
-現状のコードは 1 台の Meter Plus を前提にしています。複数デバイス対応の抽象化を入れていない理由は、まだ必要が見えていない段階でループ処理や設定形式を複雑化させないためです。
+既存のHA VMが動いているホストをNixOS化（proxmox-nixos）すると、HAの再構築とPVE更新の追従リスクを負います。ハイパーバイザは安定優先とし、NixOSゲストだけをこのリポジトリで管理します。
+
+### VictoriaMetricsはlocalhostで待ち受け、tailnetにだけ公開する
+
+VictoriaMetricsは`127.0.0.1:8428`で待ち受けます。Grafanaは同じVMのloopbackを参照します。WSLの収集スクリプトは`tailscale serve --tcp 8428`経由でtailnetから書き込みます。DBをLANに公開しない点は変わりません。
+
+### OpenCodeの収集はNixでパッケージ化したshell + systemd timer
+
+OpenCodeの利用統計は、WSL上のsystemd user timerが1分ごとに`opencode stats --all --tools --json`を実行し、Prometheus形式でVictoriaMetricsへ送ります。`opencode stats`は公式の統計API（`/api/experimental/session/stats`）を呼ぶCLIで、SQLiteを直接読みません。常駐プロセスや独自アプリを増やさず、累計値をgaugeとして再送するだけにしています。収集スクリプトは`writeShellApplication`でパッケージ化し、`opencode` / `jq` / `curl`のパスをNixの`runtimeInputs`で固定します。unitはdotfilesリポジトリ（`nix/hosts/wsl/users/sk/`）で管理します。
+
+統計APIは生涯の累計値を返すため、差分を計算せず現在値をそのまま再送します。収集が一時的に止まっても、復旧後の最初の実行で最新値に追いつきます。
+
+モデル別のコスト・トークン・ステップ数は、統計APIの`models`配列から`opencode_model_*_total`として送ります。日別のモデル別内訳はAPIが返さないため、ダッシュボードには出しません。コストが0の期間はAPIの値（0）をそのまま使います。
+
+ツールの信頼性は、統計APIの`tools.usage`（ツール別のcalls / succeeded / failed / unfinished / durationP50）から`opencode_tool_*_by_tool_total`として送ります。エラーメッセージや日別の失敗内訳はAPIに含まれないため取得しません。
+
+`agents`ダッシュボードには、全体の累計に加えてモデル別の累計コスト（円グラフ）、実効コスト（$ / 1Mトークン）、モデル別トークン、ツール別失敗を表示します。実効コストは統計APIのコストとトークン数の比です。
+
+### sops-nix
+
+HAトークン、Grafanaの管理者パスワード、Grafanaの署名キーは`secrets/monitoring.yaml`に暗号化して保存します。監視VMのSSHホスト鍵をage recipientに追加して復号します。
 
 ## 障害境界
 
-- SwitchBot API 障害時: メトリクスは書き込まれず、プロセスは失敗終了します。
-- VictoriaMetrics 書き込み失敗時: 取得結果は破棄され、プロセスは失敗終了します。
-- Cloudflare speed test 障害時: メトリクスは書き込まれず、speed test の出力を標準エラーに残して失敗終了します。
-- 設定不足時: 起動直後に失敗します。
+- SwitchBotのBluetoothが届かない場合: HAのエンティティが`unavailable`になり、メトリクスは欠測します。
+- HAが停止した場合: VictoriaMetricsのスクレイプが失敗し、温湿度メトリクスが欠測します。
+- WSLまたはTailscaleが停止した場合: OpenCodeのメトリクスは欠測します。復旧後1分以内の実行で最新の累計値に追いつきます。
+- 監視VMが停止した場合: GrafanaとVictoriaMetricsが停止します。PVEのUI/SSHは別経路で利用できます。
+- デプロイ失敗時: deploy-rsが直前の世代へロールバックします。
 
-失敗時に即終了する理由は、不完全な状態でリトライループや代替経路を抱え込むより、systemd と監視側から異常を見つけやすくするためです。
+## リポジトリ構成
 
-## 今後の拡張ポイント
+```text
+flake.nix
+nix/
+  hosts/monitoring-01/
+    configuration.nix
+    disko.nix
+    secrets.nix
+    grafana.nix
+    grafana/dashboards/condition.json
+    grafana/dashboards/agents.json
+  devshells/default.nix
+  formatter.nix
+  treefmt.nix
+secrets/
+  monitoring.yaml
+  regza.yaml
+docs/
+  PVE.md
+  HA.md
+  DEPLOY.md
+  TROUBLESHOOTING.md
+```
 
-- デバイスが増えたら、`environment` を単一デバイス前提から複数定義へ拡張する余地があります。
-- メトリクス種別が増えたら、`climateMetricsPayload` を中心に書式を増やせます。
-- 可観測性が必要になったら、標準エラー出力に構造化ログを追加できます。
+## 今後の拡張
 
-ただし現時点では、KISS/YAGNI を優先し、必要が具体化するまでは抽象化やフォールバックは追加しない方針が適しています。
+- PVEホスト自体のメトリクスが必要になったら、監視VMに`prometheus-pve-exporter`を追加する。
+- アラートが必要になったら、vmalertなどを追加する。
+- OpenCodeのトレースやツール単位の詳細が欲しくなったら、`@devtheops/opencode-plugin-otel`をOTLPでVictoriaMetricsの`/opentelemetry/v1/metrics`へ送る。ただし履歴は収集開始後からのみになる。
+- Home Assistantの設定をGit管理したくなったら、HA側のバックアップやアドオンを検討する。

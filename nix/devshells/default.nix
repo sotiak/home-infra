@@ -35,12 +35,14 @@ pkgs.mkShell {
     (with pkgs; [
       # Keep the shell focused on the tools we use locally so editing and
       # formatting stay predictable during day-to-day host work.
+      deploy-rs
       go
-      gcc
       nixd
+      nixos-anywhere
       # Make direnv able to decrypt the checked-in secret source instead of
       # relying on whatever happens to be installed on the host machine.
       sops
+      ssh-to-age
     ])
     ++ preCommitCheck.enabledPackages;
 

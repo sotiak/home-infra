@@ -1,6 +1,1 @@
-# Keep the host-local Grafana state key in the repo because this machine owns
-# the Grafana data directory and needs a stable key across rebuilds.
-filter = '''
-attributes["path"] == "nix/hosts/rpi4-01/grafana.nix" &&
-string(finding["Match"]).contains("security.secret_key")
-'''
+# Grafana secrets are managed by sops-nix; no allowlist is needed.
